@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -72,9 +73,12 @@ class AppConfig:
 
 def _expand_env(value: str) -> str:
     """Expand ${ENV_VAR} references in string values."""
-    if isinstance(value, str) and "${" in value:
-        for key, val in os.environ.items():
-            value = value.replace(f"${{{key}}}", val)
+    if "${" in value:
+        return re.sub(
+            r'\$\{([^}]+)\}',
+            lambda m: os.environ.get(m.group(1), m.group(0)),
+            value,
+        )
     return value
 
 
@@ -86,10 +90,10 @@ def _apply_dict(target: Any, data: dict[str, Any]) -> None:
         current = getattr(target, key)
         if isinstance(value, dict) and hasattr(current, "__dataclass_fields__"):
             _apply_dict(current, value)
+        elif isinstance(value, str) and isinstance(current, Path):
+            setattr(target, key, Path(_expand_env(value)))
         elif isinstance(value, str):
             setattr(target, key, _expand_env(value))
-        elif isinstance(value, str) and key.endswith("_dir"):
-            setattr(target, key, Path(_expand_env(value)))
         else:
             setattr(target, key, value)
 
@@ -111,10 +115,12 @@ def load_config(path: Path | None = None) -> AppConfig:
         else:
             path = config.data_dir / "config.yaml"
 
-    if path.exists():
+    try:
         with open(path) as f:
             data = yaml.safe_load(f) or {}
         _apply_dict(config, data)
+    except FileNotFoundError:
+        pass  # No config file — use defaults
 
     # Ensure data directory exists
     config.data_dir.mkdir(parents=True, exist_ok=True)

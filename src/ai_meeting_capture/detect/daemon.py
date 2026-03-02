@@ -62,15 +62,16 @@ class DetectionDaemon:
         self._tick_count = 0
         self._processed_call_records: set[str] = set()
 
-    async def run(self) -> None:
-        """Main event loop — runs until cancelled."""
-        log.info("Detection daemon started")
-        det = self.config.detection
-        tick_interval = min(
+        det = config.detection
+        self._tick_interval = min(
             det.calendar_poll_seconds,
             det.presence_poll_seconds,
             det.process_poll_seconds,
         )
+
+    async def run(self) -> None:
+        """Main event loop — runs until cancelled."""
+        log.info("Detection daemon started")
 
         while True:
             try:
@@ -79,16 +80,12 @@ class DetectionDaemon:
                 log.exception("Detection tick failed")
 
             self._tick_count += 1
-            await asyncio.sleep(tick_interval)
+            await asyncio.sleep(self._tick_interval)
 
     async def _tick(self) -> None:
         """Single detection cycle — gather signals and decide."""
         det = self.config.detection
-        tick_interval = min(
-            det.calendar_poll_seconds,
-            det.presence_poll_seconds,
-            det.process_poll_seconds,
-        )
+        ti = self._tick_interval
 
         # Gather signals at their respective intervals
         upcoming: list[dict[str, Any]] = []
@@ -97,21 +94,21 @@ class DetectionDaemon:
         mic_active = False
 
         # Layer 1: Calendar (every calendar_poll_seconds)
-        if self._tick_count % max(1, det.calendar_poll_seconds // tick_interval) == 0:
+        if self._tick_count % max(1, det.calendar_poll_seconds // ti) == 0:
             upcoming = await check_upcoming_meetings(self.graph)
 
         # Layer 2: Presence (every presence_poll_seconds)
-        if self._tick_count % max(1, det.presence_poll_seconds // tick_interval) == 0:
+        if self._tick_count % max(1, det.presence_poll_seconds // ti) == 0:
             presence = await check_presence(self.graph)
 
         # Layer 3: OS process + mic (every process_poll_seconds)
-        if self._tick_count % max(1, det.process_poll_seconds // tick_interval) == 0:
+        if self._tick_count % max(1, det.process_poll_seconds // ti) == 0:
             meeting_process = detect_meeting_process()
             if meeting_process:
                 mic_active = is_mic_active()
 
         # Layer 4: Call records (every 2 minutes)
-        if self._tick_count % max(1, 120 // tick_interval) == 0:
+        if self._tick_count % max(1, 120 // ti) == 0:
             await self._check_call_records()
 
         # --- Decision: should we be recording? ---
@@ -143,7 +140,7 @@ class DetectionDaemon:
             trigger_source = f"process:{meeting_process}"
 
         # --- Act on decision ---
-        grace_ticks = det.stop_grace_seconds // tick_interval
+        grace_ticks = det.stop_grace_seconds // ti
 
         if should_record and self.session.state == RecordingState.IDLE:
             await self._start_recording(trigger_source or "unknown", metadata)
@@ -212,12 +209,15 @@ class DetectionDaemon:
     async def _check_call_records(self) -> None:
         """Layer 4: Check for recently ended call records."""
         records = await check_recent_call_records(self.graph)
+        current_ids: set[str] = set()
         for record in records:
             record_id = record.get("id")
-            if record_id and record_id not in self._processed_call_records:
+            if not record_id:
+                continue
+            current_ids.add(record_id)
+            if record_id not in self._processed_call_records:
                 self._processed_call_records.add(record_id)
                 log.info("Call record ended: %s", record_id)
-                # Mark any matching meeting_metadata as ready for processing
                 if record.get("end"):
                     self.db.execute(
                         """
@@ -228,3 +228,6 @@ class DetectionDaemon:
                         [record["end"], record["end"]],
                     )
                     self.db.commit()
+
+        # Prune IDs no longer in the query window to prevent unbounded growth
+        self._processed_call_records &= current_ids

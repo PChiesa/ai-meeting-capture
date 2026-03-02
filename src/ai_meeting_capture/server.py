@@ -9,12 +9,13 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import date, datetime, timezone
-from pathlib import Path
+from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
 from ai_meeting_capture.config import AppConfig, load_config
 from ai_meeting_capture.db import init_db
+from ai_meeting_capture.summarize import truncate_transcript
 
 # ---------------------------------------------------------------------------
 # Server setup
@@ -22,7 +23,7 @@ from ai_meeting_capture.db import init_db
 
 mcp = FastMCP(
     "project-task-mcp",
-    description="AI Meeting Capture — project-centric meeting task extraction",
+    instructions="AI Meeting Capture — project-centric meeting task extraction",
 )
 
 _config: AppConfig | None = None
@@ -46,6 +47,75 @@ def _get_db() -> sqlite3.Connection:
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _dynamic_update(
+    table: str,
+    row_id: int,
+    fields: list[tuple[str, Any]],
+) -> dict[str, Any] | None:
+    """Build and execute a dynamic UPDATE for the given fields.
+
+    Returns the refreshed row as a dict, or None if no fields to update.
+    """
+    db = _get_db()
+    updates: list[str] = []
+    params: list[Any] = []
+
+    for field_name, value in fields:
+        if value is not None:
+            updates.append(f"{field_name} = ?")
+            params.append(value)
+
+    if not updates:
+        return None
+
+    updates.append("updated_at = ?")
+    params.append(_now_iso())
+    params.append(row_id)
+
+    db.execute(f"UPDATE {table} SET {', '.join(updates)} WHERE id = ?", params)
+    db.commit()
+    row = db.execute(f"SELECT * FROM {table} WHERE id = ?", [row_id]).fetchone()
+    return dict(row) if row else None
+
+
+# ---------------------------------------------------------------------------
+# Internal helpers — return Python dicts (no JSON serialization)
+# ---------------------------------------------------------------------------
+
+
+def _get_meeting_metadata_dict(meeting_id: int | None = None) -> dict[str, Any] | None:
+    db = _get_db()
+    if meeting_id:
+        row = db.execute(
+            "SELECT * FROM meeting_metadata WHERE id = ?", [meeting_id]
+        ).fetchone()
+    else:
+        row = db.execute(
+            "SELECT * FROM meeting_metadata ORDER BY started_at DESC LIMIT 1"
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def _get_transcript_dict(meeting_id: int) -> dict[str, Any] | None:
+    db = _get_db()
+    row = db.execute(
+        "SELECT * FROM transcripts WHERE meeting_id = ? ORDER BY created_at DESC LIMIT 1",
+        [meeting_id],
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def _list_projects_dicts(status: str | None = None) -> list[dict[str, Any]]:
+    db = _get_db()
+    if status:
+        rows = db.execute(
+            "SELECT * FROM projects WHERE status = ? ORDER BY name", [status]
+        ).fetchall()
+    else:
+        rows = db.execute("SELECT * FROM projects ORDER BY name").fetchall()
+    return [dict(r) for r in rows]
 
 
 # ---------------------------------------------------------------------------
@@ -85,14 +155,10 @@ def get_transcript(meeting_id: int) -> str:
     Args:
         meeting_id: The meeting_metadata ID.
     """
-    db = _get_db()
-    row = db.execute(
-        "SELECT * FROM transcripts WHERE meeting_id = ? ORDER BY created_at DESC LIMIT 1",
-        [meeting_id],
-    ).fetchone()
+    row = _get_transcript_dict(meeting_id)
     if row is None:
         return json.dumps({"error": "No transcript found for this meeting"})
-    return json.dumps(dict(row), default=str)
+    return json.dumps(row, default=str)
 
 
 @mcp.tool()
@@ -132,14 +198,7 @@ def list_projects(status: str | None = None) -> str:
     Args:
         status: Filter by status — 'active', 'paused', or 'completed'.
     """
-    db = _get_db()
-    if status:
-        rows = db.execute(
-            "SELECT * FROM projects WHERE status = ? ORDER BY name", [status]
-        ).fetchall()
-    else:
-        rows = db.execute("SELECT * FROM projects ORDER BY name").fetchall()
-    return json.dumps([dict(r) for r in rows], default=str)
+    return json.dumps(_list_projects_dicts(status), default=str)
 
 
 @mcp.tool()
@@ -193,36 +252,17 @@ def update_project(
         keywords: New comma-separated keywords.
         client_domains: New comma-separated client domains.
     """
-    db = _get_db()
-    updates: list[str] = []
-    params: list[str | int] = []
-
-    for field_name, value in [
+    result = _dynamic_update("projects", project_id, [
         ("name", name),
         ("client", client),
         ("description", description),
         ("status", status),
         ("keywords", keywords),
         ("client_domains", client_domains),
-    ]:
-        if value is not None:
-            updates.append(f"{field_name} = ?")
-            params.append(value)
-
-    if not updates:
+    ])
+    if result is None:
         return json.dumps({"error": "No fields to update"})
-
-    updates.append("updated_at = ?")
-    params.append(_now_iso())
-    params.append(project_id)
-
-    db.execute(
-        f"UPDATE projects SET {', '.join(updates)} WHERE id = ?",
-        params,
-    )
-    db.commit()
-    row = db.execute("SELECT * FROM projects WHERE id = ?", [project_id]).fetchone()
-    return json.dumps(dict(row), default=str) if row else json.dumps(None)
+    return json.dumps(result, default=str)
 
 
 @mcp.tool()
@@ -364,33 +404,17 @@ def update_task(
         assigned_to: New assignee.
         deadline: New deadline.
     """
-    db = _get_db()
-    updates: list[str] = []
-    params: list[str | int] = []
-
-    for field_name, value in [
+    result = _dynamic_update("tasks", task_id, [
         ("title", title),
         ("description", description),
         ("status", status),
         ("priority", priority),
         ("assigned_to", assigned_to),
         ("deadline", deadline),
-    ]:
-        if value is not None:
-            updates.append(f"{field_name} = ?")
-            params.append(value)
-
-    if not updates:
+    ])
+    if result is None:
         return json.dumps({"error": "No fields to update"})
-
-    updates.append("updated_at = ?")
-    params.append(_now_iso())
-    params.append(task_id)
-
-    db.execute(f"UPDATE tasks SET {', '.join(updates)} WHERE id = ?", params)
-    db.commit()
-    row = db.execute("SELECT * FROM tasks WHERE id = ?", [task_id]).fetchone()
-    return json.dumps(dict(row), default=str) if row else json.dumps(None)
+    return json.dumps(result, default=str)
 
 
 @mcp.tool()
@@ -468,16 +492,8 @@ def get_meeting_metadata(meeting_id: int | None = None) -> str:
     Args:
         meeting_id: Specific meeting ID, or None for the latest.
     """
-    db = _get_db()
-    if meeting_id:
-        row = db.execute(
-            "SELECT * FROM meeting_metadata WHERE id = ?", [meeting_id]
-        ).fetchone()
-    else:
-        row = db.execute(
-            "SELECT * FROM meeting_metadata ORDER BY started_at DESC LIMIT 1"
-        ).fetchone()
-    return json.dumps(dict(row), default=str) if row else json.dumps(None)
+    row = _get_meeting_metadata_dict(meeting_id)
+    return json.dumps(row, default=str) if row else json.dumps(None)
 
 
 @mcp.tool()
@@ -507,15 +523,15 @@ def get_calendar_context(meeting_id: int) -> str:
     Args:
         meeting_id: The meeting to classify.
     """
-    metadata = json.loads(get_meeting_metadata(meeting_id))
-    transcript = json.loads(get_transcript(meeting_id))
-    projects = json.loads(list_projects(status="active"))
+    metadata = _get_meeting_metadata_dict(meeting_id)
+    transcript = _get_transcript_dict(meeting_id)
+    projects = _list_projects_dicts(status="active")
 
-    # Build a preview from the transcript (first 20 segments or 2000 chars)
     transcript_preview = None
-    if transcript and "error" not in transcript:
+    if transcript:
         full_text = transcript.get("full_text", "")
-        transcript_preview = full_text[:2000] if full_text else None
+        if full_text:
+            transcript_preview = truncate_transcript(full_text, max_chars=2000)
 
     return json.dumps({
         "calendar_metadata": metadata,
@@ -574,13 +590,8 @@ def extract_tasks_from_meeting(meeting_id: int) -> str:
         meeting_id: The meeting to extract tasks from.
     """
     db = _get_db()
-    metadata = db.execute(
-        "SELECT * FROM meeting_metadata WHERE id = ?", [meeting_id]
-    ).fetchone()
-    transcript = db.execute(
-        "SELECT * FROM transcripts WHERE meeting_id = ? ORDER BY created_at DESC LIMIT 1",
-        [meeting_id],
-    ).fetchone()
+    metadata = _get_meeting_metadata_dict(meeting_id)
+    transcript = _get_transcript_dict(meeting_id)
     classification = db.execute(
         """
         SELECT mp.*, p.name as project_name, p.client
@@ -592,8 +603,8 @@ def extract_tasks_from_meeting(meeting_id: int) -> str:
     ).fetchone()
 
     return json.dumps({
-        "metadata": dict(metadata) if metadata else None,
-        "transcript": dict(transcript) if transcript else None,
+        "metadata": metadata,
+        "transcript": transcript,
         "classification": dict(classification) if classification else None,
         "instruction": (
             "Extract all action items, decisions, and follow-ups from this "

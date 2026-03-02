@@ -14,9 +14,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ai_meeting_capture.config import AppConfig
+from ai_meeting_capture.config import AppConfig, WhisperConfig
 
 log = logging.getLogger(__name__)
+
+# Cache loaded Whisper models to avoid reloading from disk on every call.
+_whisper_cache: dict[str, Any] = {}
 
 
 @dataclass
@@ -46,30 +49,42 @@ class TranscriptResult:
         }
 
 
-def transcribe_with_whisper(audio_path: str, model: str = "medium") -> TranscriptResult:
+def _get_whisper_model(model: str, wcfg: WhisperConfig) -> Any:
+    """Return a cached WhisperModel instance, loading from disk only once per model."""
+    cache_key = f"{model}:{wcfg.compute_type}:{wcfg.cpu_threads}"
+    if cache_key not in _whisper_cache:
+        from faster_whisper import WhisperModel
+
+        _whisper_cache[cache_key] = WhisperModel(
+            model,
+            device="cpu",
+            compute_type=wcfg.compute_type,
+            cpu_threads=wcfg.cpu_threads,
+        )
+    return _whisper_cache[cache_key]
+
+
+def transcribe_with_whisper(
+    audio_path: str, model: str, config: AppConfig
+) -> TranscriptResult:
     """Transcribe audio using faster-whisper (local CPU).
 
     Args:
         audio_path: Path to the audio file (WAV, MP3, etc.).
         model: Whisper model name — "medium" or "large-v3-turbo".
+        config: Application config (reads whisper settings).
     """
-    from faster_whisper import WhisperModel
-
+    wcfg = config.transcription.whisper
     log.info("Transcribing with faster-whisper model=%s: %s", model, audio_path)
 
-    whisper = WhisperModel(
-        model,
-        device="cpu",
-        compute_type="int8",
-        cpu_threads=8,
-    )
+    whisper = _get_whisper_model(model, wcfg)
 
     segments_iter, info = whisper.transcribe(
         audio_path,
         language=None,  # auto-detect
         beam_size=1,  # greedy — faster on CPU
-        vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 1000},
+        vad_filter=wcfg.vad_filter,
+        vad_parameters={"min_silence_duration_ms": wcfg.vad_min_silence_ms},
     )
 
     segments: list[dict[str, Any]] = []
@@ -114,7 +129,6 @@ async def transcribe_with_scribe(audio_path: str, config: AppConfig) -> Transcri
     }
 
     if scribe_cfg.keyterms:
-        # Scribe supports up to 100 keyterms for vocabulary boosting
         data["keyterms"] = json.dumps(scribe_cfg.keyterms[:100])
 
     async with httpx.AsyncClient(timeout=300) as client:
@@ -183,9 +197,9 @@ async def transcribe_meeting(audio_path: str, config: AppConfig) -> TranscriptRe
         if engine == "scribe":
             return await transcribe_with_scribe(audio_path, config)
         elif engine == "whisper-turbo":
-            return transcribe_with_whisper(audio_path, model="large-v3-turbo")
+            return transcribe_with_whisper(audio_path, "large-v3-turbo", config)
         else:  # whisper-medium
-            return transcribe_with_whisper(audio_path, model="medium")
+            return transcribe_with_whisper(audio_path, "medium", config)
     except Exception as e:
         fallback = config.transcription.fallback
         log.warning("%s failed: %s — falling back to %s", engine, e, fallback)
@@ -194,4 +208,4 @@ async def transcribe_meeting(audio_path: str, config: AppConfig) -> TranscriptRe
             return await transcribe_with_scribe(audio_path, config)
 
         model = "large-v3-turbo" if "turbo" in fallback else "medium"
-        return transcribe_with_whisper(audio_path, model=model)
+        return transcribe_with_whisper(audio_path, model, config)

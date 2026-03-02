@@ -46,3 +46,14 @@ def test_load_config_from_yaml(tmp_path: Path) -> None:
     assert config.detection.calendar_poll_seconds == 30
     # Unchanged defaults
     assert config.detection.presence_poll_seconds == 15
+
+
+def test_data_dir_from_yaml_is_path(tmp_path: Path) -> None:
+    config_data = {"data_dir": str(tmp_path / "custom-data")}
+    config_path = tmp_path / "config.yaml"
+    with open(config_path, "w") as f:
+        yaml.dump(config_data, f)
+
+    config = load_config(config_path)
+    assert isinstance(config.data_dir, Path)
+    assert config.data_dir == tmp_path / "custom-data"
