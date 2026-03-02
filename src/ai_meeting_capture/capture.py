@@ -1,0 +1,1 @@
+"""Audio capture for meeting recording."""
