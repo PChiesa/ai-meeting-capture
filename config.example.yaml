@@ -1,0 +1,50 @@
+# AI Meeting Capture — Configuration
+# Copy this file to ~/.ai-meeting-capture/config.yaml and edit as needed.
+
+# Where to store the database and other data files
+data_dir: "~/.ai-meeting-capture"
+
+# ── Transcription engine configuration ──
+transcription:
+  # Which engine to use by default: "whisper-medium", "whisper-turbo", or "scribe"
+  default: "whisper-medium"
+  # Fallback engine if the primary fails (e.g. scribe API is down)
+  fallback: "whisper-medium"
+
+  # ElevenLabs Scribe v2 (cloud API — best accuracy, fastest)
+  scribe:
+    api_key: "${ELEVENLABS_API_KEY}"
+    zero_retention: true
+    # Project-specific terms to boost transcription accuracy (up to 100)
+    keyterms:
+      - "Acme Corp"
+      - "NovaTech"
+
+  # Whisper local settings (applies to both medium and turbo)
+  whisper:
+    model: "large-v3-turbo"  # or "medium"
+    compute_type: "int8"
+    cpu_threads: 8
+    vad_filter: true
+    vad_min_silence_ms: 1000
+
+# ── Microsoft Graph API (for calendar + presence detection) ──
+graph:
+  client_id: ""      # Azure AD app registration client ID
+  tenant_id: ""      # Azure AD tenant ID
+  scopes:
+    - "Calendars.Read"
+    - "Presence.Read"
+    - "User.Read"
+
+# ── Detection daemon intervals ──
+detection:
+  calendar_poll_seconds: 60   # How often to check calendar (Layer 1)
+  presence_poll_seconds: 15   # How often to check Teams presence (Layer 2)
+  process_poll_seconds: 10    # How often to scan OS processes (Layer 3)
+  stop_grace_seconds: 60      # Wait time before stopping recording
+  pre_start_seconds: 120      # Start recording N seconds before meeting
+
+# ── Meetily integration ──
+# Path to Meetily's SQLite database (for reading audio file paths)
+meetily_db_path: ""
