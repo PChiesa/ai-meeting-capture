@@ -1,0 +1,3 @@
+[submodule "meetily"]
+	path = meetily
+	url = https://github.com/Zackriya-Solutions/meeting-minutes.git
