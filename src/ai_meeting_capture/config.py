@@ -63,19 +63,25 @@ class DetectionConfig:
 
 
 @dataclass
+class MeetilyConfig:
+    backend_url: str = "http://localhost:5167"
+    data_dir: str = ""  # Empty means auto-detect per platform
+
+
+@dataclass
 class AppConfig:
     data_dir: Path = field(default_factory=_default_data_dir)
     transcription: TranscriptionConfig = field(default_factory=TranscriptionConfig)
     graph: GraphConfig = field(default_factory=GraphConfig)
     detection: DetectionConfig = field(default_factory=DetectionConfig)
-    meetily_db_path: str = ""
+    meetily: MeetilyConfig = field(default_factory=MeetilyConfig)
 
 
 def _expand_env(value: str) -> str:
     """Expand ${ENV_VAR} references in string values."""
     if "${" in value:
         return re.sub(
-            r'\$\{([^}]+)\}',
+            r"\$\{([^}]+)\}",
             lambda m: os.environ.get(m.group(1), m.group(0)),
             value,
         )
